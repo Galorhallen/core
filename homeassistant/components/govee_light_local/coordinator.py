@@ -9,11 +9,16 @@ from typing import override
 from govee_local_api import GoveeController, GoveeDevice
 
 from homeassistant.components import network
-from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntry, ConfigEntryState
-from homeassistant.const import CONF_IP_ADDRESS
+from homeassistant.config_entries import (
+    SOURCE_IGNORE,
+    SOURCE_INTEGRATION_DISCOVERY,
+    ConfigEntry,
+    ConfigEntryState,
+)
+from homeassistant.const import CONF_IP_ADDRESS, CONF_MODEL
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, discovery_flow
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -23,6 +28,8 @@ from .const import (
     CLEANUP_TIMEOUT,
     CLEANUP_WAIT_TIMEOUT,
     CONF_DISCOVERY_INTERVAL_DEFAULT,
+    CONF_FINGERPRINT,
+    CONF_LEGACY_LAMPS,
     CONF_LISTENING_PORT_DEFAULT,
     CONF_MULTICAST_ADDRESS_DEFAULT,
     CONF_TARGET_PORT_DEFAULT,
@@ -81,6 +88,16 @@ async def async_get_listening_addresses(hass: HomeAssistant) -> list[str]:
             for ipv4 in adapter["ipv4"]
         }
     )
+
+
+@callback
+def async_get_pending_legacy_lamps(hass: HomeAssistant) -> set[str]:
+    """Return the lamps a migrated entry still has to add itself."""
+    return {
+        fingerprint
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        for fingerprint in entry.data.get(CONF_LEGACY_LAMPS, {})
+    }
 
 
 def log_bound_addresses(controller: GoveeController) -> None:
@@ -230,10 +247,21 @@ class GoveeLocalApiCoordinator(DataUpdateCoordinator[list[GoveeDevice]]):
             # Left untracked, so it counts as new once that entry is removed.
             self._controller.remove_device(device)
             return False
-        if entry is None or entry.state not in (
-            ConfigEntryState.LOADED,
-            ConfigEntryState.SETUP_RETRY,
-        ):
+        if entry is None:
+            # Offered only the first time it is heard, not on every reply.
+            if is_new and fingerprint not in async_get_pending_legacy_lamps(self.hass):
+                discovery_flow.async_create_flow(
+                    self.hass,
+                    DOMAIN,
+                    context={"source": SOURCE_INTEGRATION_DISCOVERY},
+                    data={
+                        CONF_IP_ADDRESS: device.ip,
+                        CONF_FINGERPRINT: fingerprint,
+                        CONF_MODEL: device.sku,
+                    },
+                )
+            return True
+        if entry.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY):
             return True
         if entry.data[CONF_IP_ADDRESS] != device.ip:
             self.hass.config_entries.async_update_entry(
